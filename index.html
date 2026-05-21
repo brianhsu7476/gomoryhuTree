@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gomory–Hu tree (Gusfield) animation</title>
+  <style>
+    :root {
+      font-family: system-ui, sans-serif;
+      color: #1a1a1a;
+      background: #f4f4f5;
+    }
+    body { margin: 0; padding: 16px; max-width: 1420px; margin-inline: auto; }
+    h1 { font-size: 1.25rem; font-weight: 650; margin: 0 0 8px; }
+    p.meta { margin: 0 0 16px; color: #444; font-size: 0.9rem; line-height: 1.45; }
+    #wrap { background: #fff; border-radius: 12px; box-shadow: 0 1px 3px rgb(0 0 0 / 0.08); padding: 12px; }
+    canvas { display: block; width: 100%; height: auto; border-radius: 8px; background: #fafafa; }
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      margin-top: 12px; padding-top: 12px; border-top: 1px solid #e8e8ea;
+    }
+    button {
+      padding: 8px 14px; border-radius: 8px; border: 1px solid #ccc;
+      background: #fff; cursor: pointer; font-size: 0.9rem;
+    }
+    button:hover { background: #f0f0f2; }
+    input[type="range"] { flex: 1; min-width: 160px; }
+    .legend { font-size: 0.85rem; color: #333; margin-top: 8px; }
+    code { font-size: 0.82rem; background: #eee; padding: 2px 6px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>Gomory–Hu Tree Construction</h1>
+  <p class="meta">
+    Left: original undirected graph (edge labels are capacities). Right: evolving cut tree (star updated after each minimum <code>s</code>–<code>t</code> cut).
+    Use the slider or Play to step through the <code>n − 1</code> flow computations.
+  </p>
+  <div id="wrap">
+    <canvas id="cv" width="1380" height="698"></canvas>
+    <div class="controls">
+      <button type="button" id="prev">Prev</button>
+      <button type="button" id="next">Next</button>
+      <button type="button" id="play">Play</button>
+      <label>Step <span id="stepLabel">0</span> / <span id="stepMax">0</span></label>
+      <input type="range" id="slider" min="0" max="0" value="0" />
+      <label>Speed <input type="range" id="speed" min="200" max="2000" value="900" /></label>
+    </div>
+    <div class="legend" id="caption"></div>
+  </div>
+
+  <script>
+(function () {
+  'use strict';
+
+  /** ---------- Example graph: vertices 0..n−1, root 0 for the Gusfield star ---------- */
+  const N = 8;
+  const EDGES = [
+    [0, 1, 3],
+    [1, 2, 2],
+    [2, 3, 5],
+    [3, 0, 1],
+    [0, 4, 4],
+    [1, 4, 2],
+    [2, 5, 3],
+    [3, 5, 2],
+    [4, 6, 3],
+    [5, 6, 4],
+    [6, 7, 2],
+    [5, 7, 3],
+  ];
+
+  /** ---------- Max-flow / min-cut (Edmonds–Karp), undirected → bidirected residual ---------- */
+  function cloneResidual(n, undirectedEdges) {
+    const cap = Array.from({ length: n }, () => Array(n).fill(0));
+    for (const [u, v, c] of undirectedEdges) {
+      cap[u][v] += c;
+      cap[v][u] += c;
+    }
+    return cap;
+  }
+
+  function edmondsKarp(cap, s, t) {
+    const n = cap.length;
+    let flow = 0;
+    const INF = 1e30;
+    while (true) {
+      const pred = Array(n).fill(-1);
+      const q = [s];
+      pred[s] = s;
+      for (let qi = 0; qi < q.length && pred[t] === -1; qi++) {
+        const u = q[qi];
+        for (let v = 0; v < n; v++) {
+          if (pred[v] === -1 && cap[u][v] > 1e-12) {
+            pred[v] = u;
+            q.push(v);
+          }
+        }
+      }
+      if (pred[t] === -1) break;
+      let add = INF;
+      for (let v = t; v !== s; v = pred[v]) {
+        add = Math.min(add, cap[pred[v]][v]);
+      }
+      for (let v = t; v !== s; v = pred[v]) {
+        const u = pred[v];
+        cap[u][v] -= add;
+        cap[v][u] += add;
+      }
+      flow += add;
+    }
+    const seen = Array(n).fill(false);
+    const stack = [s];
+    seen[s] = true;
+    while (stack.length) {
+      const u = stack.pop();
+      for (let v = 0; v < n; v++) {
+        if (!seen[v] && cap[u][v] > 1e-12) {
+          seen[v] = true;
+          stack.push(v);
+        }
+      }
+    }
+    const part0 = [];
+    const part1 = [];
+    for (let i = 0; i < n; i++) (seen[i] ? part0 : part1).push(i);
+    return { flow, seen, part0, part1 };
+  }
+
+  function minimumCut(undirectedEdges, n, s, t) {
+    const cap = cloneResidual(n, undirectedEdges);
+    return edmondsKarp(cap, s, t);
+  }
+
+  /** Label keys follow Gusfield / NetworkX: ordered pair (child end, neighbor end). */
+  function ok(a, b) {
+    return `${a}|${b}`;
+  }
+
+  function rawTreeEdgeWeight(labels, a, b) {
+    const f = labels[ok(a, b)];
+    if (f !== undefined && f !== null) return f;
+    return labels[ok(b, a)];
+  }
+
+  /** Gusfield GH tree — mirrors networkx/algorithms/flow/gomory_hu.py */
+  function gomoryHuTrace(n, undirectedEdges, root) {
+    const steps = [];
+    const nodesOrder = [];
+    for (let i = 0; i < n; i++) nodesOrder.push(i);
+    const tree = {};
+    const labels = Object.create(null);
+
+    for (let i = 0; i < nodesOrder.length; i++) {
+      const node = nodesOrder[i];
+      if (node === root) continue;
+      tree[node] = root;
+    }
+
+    function snap(phase, extra) {
+      steps.push({
+        phase,
+        tree: { ...tree },
+        labels: { ...labels },
+        ...extra,
+      });
+    }
+
+    snap('init', { caption: `Initialize cut tree: start with center vertex ${root}.` });
+
+    const treeKeysInOrder = nodesOrder.filter((x) => x !== root);
+
+    for (const source of treeKeysInOrder) {
+      let target = tree[source];
+      const { flow, part0 } = minimumCut(undirectedEdges, n, source, target);
+      const partition0Set = new Set(part0);
+
+      snap('picked_pair', {
+        source,
+        target,
+        cutValue: flow,
+        partition0: part0,
+        caption: `Compute min-cut between source = ${source} and its current neighbor target = ${target} in G. Cut value = ${flow}.`,
+      });
+
+      labels[ok(source, target)] = flow;
+
+      for (const node of part0) {
+        if (node !== source && tree[node] !== undefined && tree[node] === target) {
+          const prev = rawTreeEdgeWeight(labels, node, target);
+          delete labels[ok(node, target)];
+          delete labels[ok(target, node)];
+          tree[node] = source;
+          if (prev !== undefined && prev !== null) {
+            labels[ok(node, source)] = prev;
+          }
+        }
+      }
+
+      if (target !== root && partition0Set.has(tree[target])) {
+        labels[ok(source, tree[target])] = labels[ok(target, tree[target])];
+        labels[ok(target, source)] = flow;
+        const oldTsParent = tree[target];
+        tree[source] = oldTsParent;
+        tree[target] = source;
+      }
+
+      const edgesGH = [];
+      for (const u of Object.keys(tree)) {
+        const ui = Number(u);
+        const v = tree[ui];
+        const w = rawTreeEdgeWeight(labels, ui, v);
+        edgesGH.push([ui, v, w]);
+      }
+
+      snap('after_update', {
+        caption: `Updated forest parent pointers using the ${flow}-cut; partial cut tree edges (only weights already stored on tree edges): ${edgesGH.map(([a, b, w]) => `${a}–${b}${w != null ? ` (${w})` : ''}`).join(', ')}.`,
+      });
+    }
+
+    const finalEdges = [];
+    for (const u of Object.keys(tree)) {
+      const ui = Number(u);
+      const par = tree[ui];
+      finalEdges.push([
+        ui,
+        par,
+        rawTreeEdgeWeight(labels, ui, par),
+      ]);
+    }
+
+    snap('final', {
+      caption: `Done. Gomory–Hu tree has edges: ${finalEdges.map(([a,b,w]) => `${a}–${b} weight ${w}`).join('; ')}.`,
+      finalEdges,
+    });
+
+    return steps;
+  }
+
+  /** ---------- Layout ---------- */
+  function circleXY(cx, cy, r, i, m) {
+    const a = (i / m) * Math.PI * 2 - Math.PI / 2;
+    return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+  }
+
+  /** Equal vertical gap between every consecutive depth (root→L1, L1→L2, …). */
+  function layoutGH(root, parentOf, leafGap, depthGap, rootLiftPx) {
+    const children = {};
+    for (let v = 0; v < N; v++) {
+      const p = parentOf[v];
+      if (p === undefined || p === null) continue;
+      if (!children[p]) children[p] = [];
+      children[p].push(v);
+    }
+    const pos = {};
+    const cx = 975;
+    /** Vertical anchor for GH layout; lower ⇒ entire tree shifts up on canvas. */
+    const cy = 302;
+    let cursorX = cx - Math.round(leafGap * (N / 2));
+
+    function yAtDepth(depth) {
+      const rootY = cy - rootLiftPx;
+      return rootY + depth * depthGap;
+    }
+
+    function place(u, depth) {
+      const ch = children[u] || [];
+      if (ch.length === 0) {
+        pos[u] = [cursorX, yAtDepth(depth)];
+        cursorX += leafGap;
+        return pos[u][0];
+      }
+      const xs = ch.map((c) => place(c, depth + 1));
+      const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+      pos[u] = [mx, yAtDepth(depth)];
+      return mx;
+    }
+
+    place(root, 0);
+    return pos;
+  }
+
+  /** ---------- Draw ---------- */
+  const canvas = document.getElementById('cv');
+  const ctx = canvas.getContext('2d');
+  const NODE_IMG_SIZE = 44;
+
+  const vertexImg = new Image();
+  vertexImg.src = 'arctan.png';
+
+  const steps = gomoryHuTrace(N, EDGES, 0);
+  let stepIndex = 0;
+  let playTimer = null;
+
+  const slider = document.getElementById('slider');
+  const stepLabel = document.getElementById('stepLabel');
+  const stepMax = document.getElementById('stepMax');
+  const captionEl = document.getElementById('caption');
+
+  slider.max = String(steps.length - 1);
+  stepMax.textContent = String(steps.length - 1);
+
+  const gPos = {};
+  const gx0 = 292;
+  const gy0 = 302;
+  const gr = 210;
+  /** Horizontal spread between leaves; ghDepthGap is the same between every two adjacent levels. */
+  const ghLeafGap = Math.max(58, Math.min(92, Math.floor(660 / N)));
+  const ghDepthGap = N >= 7 ? 96 : 88;
+  /** Larger ⇒ root (and whole tree) sits higher; frees space below / allows shorter canvas. */
+  const ghRootLift = N >= 7 ? 216 : 182;
+  for (let i = 0; i < N; i++) {
+    const [x, y] = circleXY(gx0, gy0, gr, i, N);
+    gPos[i] = [x, y];
+  }
+
+  function strokeEdge(x1, y1, x2, y2, color, width) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Weight badge at edge midpoint (geometric center of segment). */
+  function drawEdgeWeightLabel(x1, y1, x2, y2, label) {
+    if (label == null || String(label).length === 0) return;
+
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+
+    ctx.save();
+    const padX = 10;
+    const padY = 7;
+    const fontPx = 18;
+    ctx.font = `600 ${fontPx}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const txt = String(label);
+    const tw = ctx.measureText(txt).width;
+    const bw = Math.ceil(tw + padX * 2);
+    const bh = fontPx + padY * 2;
+    ctx.fillStyle = 'rgba(30,30,35,0.92)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 1;
+    const bx = mx - bw / 2;
+    const by = my - bh / 2;
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(txt, mx, my + 0.5);
+    ctx.restore();
+  }
+
+  function drawVertexSprite(x, y, highlight) {
+    const s = NODE_IMG_SIZE + (highlight ? 10 : 0);
+    const half = s / 2;
+    if (vertexImg.complete && vertexImg.naturalWidth > 0) {
+      ctx.save();
+      if (highlight) {
+        ctx.shadowColor = 'rgba(30,120,255,0.55)';
+        ctx.shadowBlur = 18;
+      }
+      ctx.drawImage(vertexImg, x - half, y - half, s, s);
+      ctx.restore();
+    } else {
+      ctx.beginPath();
+      ctx.arc(x, y, half, 0, Math.PI * 2);
+      ctx.fillStyle = highlight ? '#a8d4ff' : '#ddd';
+      ctx.fill();
+      ctx.strokeStyle = '#888';
+      ctx.stroke();
+    }
+  }
+
+  /** Centered on vertex position (middle of arctan.png). */
+  function drawVertexId(x, y, id, highlight) {
+    const txt = String(id);
+    ctx.save();
+    ctx.font = `bold ${highlight ? 19 : 18}px system-ui,sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    ctx.strokeText(txt, x, y + 0.5);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(txt, x, y + 0.5);
+    ctx.restore();
+  }
+
+  function render() {
+    const st = steps[stepIndex];
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.fillStyle = '#888';
+    ctx.font = '16px system-ui,sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('Original graph G', 24, 38);
+    ctx.fillText('Cut tree T (Gomory–Hu)', 688, 38);
+
+    const leftLabels = [];
+    for (const [u, v, c] of EDGES) {
+      const [x1, y1] = gPos[u];
+      const [x2, y2] = gPos[v];
+      strokeEdge(x1, y1, x2, y2, '#b8bcc6', 3);
+      leftLabels.push([x1, y1, x2, y2, c]);
+    }
+
+    const highlight = new Set();
+    if (st.phase === 'picked_pair') {
+      highlight.add(st.source);
+      highlight.add(st.target);
+      const ps = new Set(st.partition0);
+      for (let i = 0; i < N; i++) {
+        const col = ps.has(i) ? 'rgba(80,160,255,0.22)' : 'rgba(255,160,80,0.18)';
+        ctx.beginPath();
+        ctx.arc(gPos[i][0], gPos[i][1], NODE_IMG_SIZE, 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+      }
+    }
+
+    for (let i = 0; i < N; i++) {
+      drawVertexSprite(gPos[i][0], gPos[i][1], highlight.has(i));
+    }
+
+    const root = 0;
+    const fakeParent = {};
+    fakeParent[root] = null;
+    const tree = st.tree || {};
+    for (const [u, p] of Object.entries(tree)) {
+      fakeParent[Number(u)] = p;
+    }
+
+    const thPos = layoutGH(root, fakeParent, ghLeafGap, ghDepthGap, ghRootLift);
+
+    const rightLabels = [];
+    for (const u of Object.keys(tree)) {
+      const ui = Number(u);
+      const v = tree[ui];
+      const [x1, y1] = thPos[ui];
+      const [x2, y2] = thPos[v];
+      let wgt;
+      if (st.phase === 'picked_pair' && ui === st.source && v === st.target) {
+        wgt = st.cutValue;
+      } else {
+        wgt = rawTreeEdgeWeight(st.labels, ui, v);
+      }
+      strokeEdge(x1, y1, x2, y2, '#3d7a46', 4);
+      rightLabels.push([x1, y1, x2, y2, wgt !== undefined && wgt !== null ? wgt : '']);
+    }
+
+    for (let i = 0; i < N; i++) {
+      if (!thPos[i]) continue;
+      const hi =
+        st.phase === 'picked_pair' &&
+        (i === st.source || i === st.target);
+      drawVertexSprite(thPos[i][0], thPos[i][1], hi);
+    }
+
+    for (const row of leftLabels) {
+      drawEdgeWeightLabel(row[0], row[1], row[2], row[3], row[4]);
+    }
+    for (const row of rightLabels) {
+      drawEdgeWeightLabel(row[0], row[1], row[2], row[3], row[4]);
+    }
+
+    for (let i = 0; i < N; i++) {
+      drawVertexId(gPos[i][0], gPos[i][1], i, highlight.has(i));
+    }
+    for (let i = 0; i < N; i++) {
+      if (!thPos[i]) continue;
+      const hi =
+        st.phase === 'picked_pair' &&
+        (i === st.source || i === st.target);
+      drawVertexId(thPos[i][0], thPos[i][1], i, hi);
+    }
+
+    stepLabel.textContent = String(stepIndex);
+    slider.value = String(stepIndex);
+    captionEl.textContent = st.caption || '';
+  }
+
+  function setStep(i) {
+    stepIndex = Math.max(0, Math.min(steps.length - 1, i));
+    render();
+  }
+
+  slider.addEventListener('input', () => setStep(Number(slider.value)));
+  document.getElementById('prev').addEventListener('click', () => setStep(stepIndex - 1));
+  document.getElementById('next').addEventListener('click', () => setStep(stepIndex + 1));
+
+  document.getElementById('play').addEventListener('click', function () {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+      this.textContent = 'Play';
+      return;
+    }
+    this.textContent = 'Pause';
+    const speedEl = document.getElementById('speed');
+    const tick = () => {
+      if (stepIndex >= steps.length - 1) {
+        setStep(0);
+      } else {
+        setStep(stepIndex + 1);
+      }
+    };
+    playTimer = setInterval(tick, Number(speedEl.value));
+  });
+
+  vertexImg.onload = () => render();
+  vertexImg.onerror = () => render();
+  render();
+})();
+  </script>
+</body>
+</html>
